@@ -134,11 +134,34 @@ impl WindowsWindowState {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
-        let origin = logical_point(window_params.x as f32, window_params.y as f32, scale_factor);
-        let physical_size = size(
-            DevicePixels(window_params.cx),
-            DevicePixels(window_params.cy),
-        );
+        // `CreateWindowExW` passes `CW_USEDEFAULT` (`i32::MIN`, i.e. `-2^31`)
+        // for `x`, `y`, `cx`, `cy`, which is delivered verbatim in `WM_NCCREATE`.
+        // Casting negative `CW_USEDEFAULT` to `u32` in `WgpuRenderer::new` would
+        // request a `2^31 x 2^31` swapchain surface until `SetWindowPlacement` /
+        // `WM_SIZE` applies the real bounds. Clamp unset dimensions to 0 so the
+        // initial surface starts at 1x1 cleanly.
+        let initial_x = if window_params.x == CW_USEDEFAULT {
+            0
+        } else {
+            window_params.x
+        };
+        let initial_y = if window_params.y == CW_USEDEFAULT {
+            0
+        } else {
+            window_params.y
+        };
+        let initial_cx = if window_params.cx == CW_USEDEFAULT {
+            0
+        } else {
+            window_params.cx.max(0)
+        };
+        let initial_cy = if window_params.cy == CW_USEDEFAULT {
+            0
+        } else {
+            window_params.cy.max(0)
+        };
+        let origin = logical_point(initial_x as f32, initial_y as f32, scale_factor);
+        let physical_size = size(DevicePixels(initial_cx), DevicePixels(initial_cy));
         let logical_size = { physical_size.to_pixels(scale_factor) };
         let fullscreen_restore_bounds = Bounds {
             origin,

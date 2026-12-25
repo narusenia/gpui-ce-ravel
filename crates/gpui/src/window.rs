@@ -1138,11 +1138,20 @@ enum InputModality {
     Touch,
 }
 
+struct WindowRemovedGuard(Arc<AtomicBool>);
+
+impl Drop for WindowRemovedGuard {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    removed_guard: WindowRemovedGuard,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     is_resizable: bool,
@@ -1464,6 +1473,7 @@ impl Window {
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
+        let removed_flag = Arc::new(AtomicBool::new(false));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -1524,9 +1534,13 @@ impl Window {
             //
             // So we force a new frame, which will then send a correct `TreeUpdate`.
             let mut async_cx = cx.to_async();
+            let removed = removed_flag.clone();
             cx.foreground_executor()
                 .spawn(async move {
                     while activation_receiver.recv().await.is_ok() {
+                        if removed.load(SeqCst) {
+                            break;
+                        }
                         handle
                             .update(&mut async_cx, |_, window, _| window.refresh())
                             .log_err();
@@ -1535,9 +1549,13 @@ impl Window {
                 .detach();
 
             let mut async_cx = cx.to_async();
+            let removed = removed_flag.clone();
             cx.foreground_executor()
                 .spawn(async move {
                     while deactivation_receiver.recv().await.is_ok() {
+                        if removed.load(SeqCst) {
+                            break;
+                        }
                         handle
                             .update(&mut async_cx, |_, window, _| window.refresh())
                             .log_err();
@@ -1546,9 +1564,13 @@ impl Window {
                 .detach();
 
             let mut async_cx = cx.to_async();
+            let removed = removed_flag.clone();
             cx.foreground_executor()
                 .spawn(async move {
                     while let Ok(request) = action_receiver.recv().await {
+                        if removed.load(SeqCst) {
+                            break;
+                        }
                         handle
                             .update(&mut async_cx, |_, window, cx| {
                                 window.handle_a11y_action(request, cx);
@@ -1562,7 +1584,9 @@ impl Window {
         platform_window.on_close(Box::new({
             let window_id = handle.window_id();
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move || {
+                removed.store(true, SeqCst);
                 let _ = handle.update(&mut cx, |_, window, _| window.remove_window());
                 let _ = cx.update(|cx| {
                     SystemWindowTabController::remove_tab(cx, window_id);
@@ -1576,8 +1600,12 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            let removed = removed_flag.clone();
             let mut deferred_force_render = false;
             move |request_frame_options| {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 #[cfg(feature = "profiler")]
                 let _foreground_turn = profiler::journal::foreground_turn();
                 // This must be checked before anything else: if this request
@@ -1651,6 +1679,9 @@ impl Window {
 
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
+                    if removed.load(SeqCst) {
+                        return;
+                    }
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
@@ -1658,6 +1689,9 @@ impl Window {
                             }
                         })
                         .log_err();
+                }
+                if removed.load(SeqCst) {
+                    return;
                 }
 
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
@@ -1688,6 +1722,10 @@ impl Window {
                         .log_err();
                 }
 
+                if removed.load(SeqCst) {
+                    return;
+                }
+
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
@@ -1711,7 +1749,11 @@ impl Window {
         invalidator.set_platform_waker(platform_window.frame_waker());
         platform_window.on_resize(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move |_, _| {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
                     .log_err();
@@ -1719,7 +1761,11 @@ impl Window {
         }));
         platform_window.on_moved(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
                     .log_err();
@@ -1728,12 +1774,20 @@ impl Window {
         platform_window.on_appearance_changed(Box::new({
             let cx = cx.to_async();
             let foreground_executor = cx.foreground_executor().clone();
+            let removed = removed_flag.clone();
             move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 let mut cx = cx.clone();
+                let removed = removed.clone();
                 // Defer the update because changing the AppKit appearance may
                 // synchronously invoke this callback while App is already borrowed.
                 foreground_executor
                     .spawn(async move {
+                        if removed.load(SeqCst) {
+                            return;
+                        }
                         handle
                             .update(&mut cx, |_, window, cx| window.appearance_changed(cx))
                             .log_err();
@@ -1743,7 +1797,11 @@ impl Window {
         }));
         platform_window.on_button_layout_changed(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
                     .log_err();
@@ -1751,7 +1809,11 @@ impl Window {
         }));
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move |active| {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
@@ -1772,7 +1834,11 @@ impl Window {
         }));
         platform_window.on_hover_status_change(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move |active| {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
@@ -1783,7 +1849,11 @@ impl Window {
         }));
         platform_window.on_minimize_status_change(Box::new({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             move |minimized| {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.minimized.set(minimized);
@@ -1798,7 +1868,11 @@ impl Window {
         }));
         platform_window.on_input({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move |event| {
+                if removed.load(SeqCst) {
+                    return DispatchEventResult::default();
+                }
                 handle
                     .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
                     .log_err()
@@ -1807,7 +1881,11 @@ impl Window {
         });
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return None;
+                }
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
@@ -1823,7 +1901,11 @@ impl Window {
         });
         platform_window.on_move_tab_to_new_window({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::move_tab_to_new_window(cx, handle.window_id());
@@ -1833,7 +1915,11 @@ impl Window {
         });
         platform_window.on_merge_all_windows({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::merge_all_windows(cx, handle.window_id());
@@ -1843,7 +1929,11 @@ impl Window {
         });
         platform_window.on_select_next_tab({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::select_next_tab(cx, handle.window_id());
@@ -1853,7 +1943,11 @@ impl Window {
         });
         platform_window.on_select_previous_tab({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::select_previous_tab(cx, handle.window_id())
@@ -1863,7 +1957,11 @@ impl Window {
         });
         platform_window.on_toggle_tab_bar({
             let mut cx = cx.to_async();
+            let removed = removed_flag.clone();
             Box::new(move || {
+                if removed.load(SeqCst) {
+                    return;
+                }
                 handle
                     .update(&mut cx, |_, window, cx| {
                         let tab_bar_visible = window.platform_window.tab_bar_visible();
@@ -1883,6 +1981,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            removed_guard: WindowRemovedGuard(removed_flag),
             platform_window,
             display_id,
             is_resizable,
@@ -2109,6 +2208,7 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
+        self.removed_guard.0.store(true, SeqCst);
     }
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.

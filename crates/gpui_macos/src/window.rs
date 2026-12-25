@@ -2966,7 +2966,15 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 window_state.as_ref().lock().keystroke_for_do_command.take();
                 if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
                     return handled as BOOL;
-                } else if handled == YES {
+                } else if handled == YES
+                    && (is_composing
+                        || is_ime_printable_key
+                        || key_down_event.keystroke.key != "escape")
+                {
+                    // When not composing, `NSTextInputContext -handleEvent:` can
+                    // report `YES` for bare Escape without invoking
+                    // `doCommandBySelector:`, which would swallow Escape before
+                    // GPUI elements, keybindings, or keystroke observers see it.
                     return YES;
                 }
 

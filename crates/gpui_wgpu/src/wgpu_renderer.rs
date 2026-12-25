@@ -509,8 +509,8 @@ impl WgpuRenderer {
         let device = Arc::clone(&context.device);
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
-        let requested_width = config.size.width.0 as u32;
-        let requested_height = config.size.height.0 as u32;
+        let requested_width = config.size.width.0.max(0) as u32;
+        let requested_height = config.size.height.0.max(0) as u32;
         let clamped_width = requested_width.min(max_texture_size);
         let clamped_height = requested_height.min(max_texture_size);
 
@@ -1351,8 +1351,8 @@ impl WgpuRenderer {
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+        let width = size.width.0.max(0) as u32;
+        let height = size.height.0.max(0) as u32;
 
         if width != self.surface_config.width || height != self.surface_config.height {
             let clamped_width = width.min(self.max_texture_size);
